@@ -14,8 +14,8 @@ const BUILDING_DIR := "res://assets/buildings"
 const CAR_DIR := "res://assets/cars"
 const CAR_YAW := 0.0 # set to PI if the car models face backwards
 const HANDLE_REACH := 0.25
-const PULL_OPEN := 0.3
-const PULL_OUT := 0.5
+const PULL_OPEN := 0.35 # how far you pull the handle to fully open the door
+const DRAG_CLEAR := 1.0 # how far you drag a driver to pull him out of the car
 
 var origin: XROrigin3D
 var cam: XRCamera3D
@@ -139,6 +139,8 @@ func _load_models(dir_path: String) -> Array[PackedScene]:
 	files.sort()
 	for f in files:
 		var fname: String = f.trim_suffix(".import").trim_suffix(".remap")
+		if fname.begins_with("detail-"):
+			continue
 		if fname.get_extension().to_lower() == "glb" and not seen.has(fname):
 			seen[fname] = true
 			var res = load(dir_path + "/" + fname)
@@ -290,7 +292,7 @@ func _rig_car(n: Node3D) -> Dictionary:
 	hinge.visible = false
 	n.add_child(hinge)
 	_box(hinge, Vector3(0, 0, 0.5), Vector3(0.05, 0.7, 1.0), _mat(Color(0.5, 0.55, 0.6)))
-	return {"node": n, "driver": null, "open": false, "handle": handle, "hinge": hinge}
+	return {"node": n, "driver": null, "open": false, "door": 0.0, "handle": handle, "hinge": hinge}
 
 
 func _make_body(size: Vector3, mass: float, color: Color, with_mesh := true) -> RigidBody3D:
@@ -368,7 +370,7 @@ func _build_props() -> void:
 		crate.position = Vector3(20.6 + (i % 4) * 0.45, 0.25 + floorf(i / 4.0) * 0.45, 5.8)
 		add_child(crate)
 	var l := Label3D.new()
-	l.text = "VR CITY\nLeft stick: walk   Right stick: turn\nGrip: pick things up (gun is on the table)\nTrigger: shoot\nCARJACK: grip a car's white door handle and pull it out,\nthen grip the driver and pull him out. Press A to get in.\nRight trigger: gas   Left trigger: brake/reverse\nGrab the wheel with grip to steer (or left stick)"
+	l.text = "VR CITY\nLeft stick: walk   Right stick: turn\nGrip: pick things up (gun is on the table)\nTrigger: shoot\nCARJACK: grip a car's white door handle and pull it out,\nthen grip the driver and drag him out. Press A to get in.\nRight trigger: gas   Left trigger: brake/reverse\nGrab the wheel with grip to steer (or left stick)"
 	l.font_size = 40
 	l.pixel_size = 0.004
 	l.outline_size = 12
@@ -455,7 +457,7 @@ func _process(delta: float) -> void:
 	else:
 		_walk(delta)
 	_update_grabs()
-	_update_carjack()
+	_update_carjack(delta)
 	_update_fleeing(delta)
 	_update_gun()
 	_update_peds(delta)
@@ -530,6 +532,8 @@ func _toggle_car() -> void:
 			best = info
 	if best.is_empty():
 		return
+	best["door"] = 0.0
+	best["open"] = false
 	(best["hinge"] as Node3D).visible = false
 	var n: Node3D = best["node"]
 	if n != car:
@@ -643,6 +647,12 @@ func _drop(n: String) -> void:
 
 # ---------------------------------------------------------------- carjacking
 
+func _set_door(info: Dictionary) -> void:
+	var h: Node3D = info["hinge"]
+	h.rotation.y = deg_to_rad(-70.0) * float(info["door"])
+	h.visible = float(info["door"]) > 0.02
+
+
 func _find_jack_target(p: Vector3) -> Dictionary:
 	for info in cars:
 		var node: Node3D = info["node"]
@@ -655,11 +665,22 @@ func _find_jack_target(p: Vector3) -> Dictionary:
 	return {}
 
 
-func _update_carjack() -> void:
+func _cancel_jack(n: String) -> void:
+	if jack.has(n):
+		var j: Dictionary = jack[n]
+		if not j.is_empty() and j["stage"] == "driver":
+			var info: Dictionary = j["info"]
+			if info["driver"] != null:
+				(info["driver"] as Node3D).position = Vector3(-0.45, 0.2, 0.5)
+		jack.erase(n)
+
+
+func _update_carjack(delta: float) -> void:
+	var pulling: Array = []
 	for n in ["left", "right"]:
 		var c: XRController3D = hands[n]
 		if in_car or held[n] != null or c.get_float("grip") < 0.7:
-			jack.erase(n)
+			_cancel_jack(n)
 			continue
 		var p := c.global_position
 		if not jack.has(n) or jack[n].is_empty():
@@ -669,52 +690,82 @@ func _update_carjack() -> void:
 			continue
 		var info: Dictionary = j["info"]
 		var node: Node3D = info["node"]
-		var out_dir := (node.global_transform.basis * Vector3(-1, 0, 0)).normalized()
 		if j["stage"] == "door":
-			if (p - j["start"]).dot(out_dir) > PULL_OPEN:
+			pulling.append(info)
+			var out_dir := (node.global_transform.basis * Vector3(-1, 0, 0)).normalized()
+			var pull: float = (p - j["start"]).dot(out_dir)
+			info["door"] = clampf(pull / PULL_OPEN, 0.0, 1.0)
+			_set_door(info)
+			if info["door"] >= 1.0:
 				info["open"] = true
-				var h: Node3D = info["hinge"]
-				h.rotation.y = deg_to_rad(-70.0)
-				h.visible = true
 				c.trigger_haptic_pulse("haptic", 0.0, 0.6, 0.12, 0.0)
 				j["stage"] = "wait"
 		elif j["stage"] == "driver":
-			if info["driver"] != null and p.distance_to(j["start"]) > PULL_OUT:
-				_eject_driver(info)
+			var d: Node3D = info["driver"]
+			if d == null:
+				j["stage"] = "wait"
+				continue
+			d.global_position = p + Vector3(0, -0.95, 0)
+			if p.distance_to(node.to_global(Vector3(-0.45, 0.9, 0.5))) > DRAG_CLEAR:
+				_eject_driver(info, hand_vel[n])
 				c.trigger_haptic_pulse("haptic", 0.0, 1.0, 0.2, 0.0)
 				j["stage"] = "wait"
+	for info in cars:
+		if not info["open"] and float(info["door"]) > 0.0 and not pulling.has(info):
+			info["door"] = move_toward(float(info["door"]), 0.0, 2.0 * delta)
+			_set_door(info)
 
 
-func _eject_driver(info: Dictionary) -> void:
+func _eject_driver(info: Dictionary, vel: Vector3) -> void:
 	var d: Node3D = info["driver"]
-	var node: Node3D = info["node"]
 	info["driver"] = null
 	traffic.erase(info)
+	var gp := d.global_position
+	var rb := RigidBody3D.new()
+	rb.mass = 70.0
+	rb.linear_damp = 0.2
+	rb.angular_damp = 1.0
+	var cs := CollisionShape3D.new()
+	var cap := CapsuleShape3D.new()
+	cap.radius = 0.3
+	cap.height = 1.7
+	cs.shape = cap
+	rb.add_child(cs)
 	d.get_parent().remove_child(d)
-	add_child(d)
 	d.scale = Vector3.ONE
-	d.global_position = node.to_global(Vector3(-1.7, 0.25, 0.5))
-	d.rotation = Vector3(-PI / 2.0, node.rotation.y, 0.0)
-	fleeing.append({"node": d, "t": 3.0, "run": 8.0})
+	d.rotation = Vector3.ZERO
+	d.position = Vector3(0, -0.85, 0)
+	rb.add_child(d)
+	rb.add_to_group("grab")
+	add_child(rb)
+	rb.global_position = gp + Vector3(0, 0.9, 0)
+	rb.linear_velocity = vel
+	fleeing.append({"node": rb, "t": 4.0, "run": 8.0})
 
 
 func _update_fleeing(delta: float) -> void:
 	for f in fleeing.duplicate():
-		var d: Node3D = f["node"]
+		var rb: RigidBody3D = f["node"]
 		if f["t"] > 0.0:
 			f["t"] -= delta
 			if f["t"] <= 0.0:
-				d.rotation = Vector3.ZERO
-				d.position.y = 0.0
+				for n in ["left", "right"]:
+					if held[n] == rb:
+						_drop(n)
+				rb.remove_from_group("grab")
+				var pos := rb.global_position
+				rb.global_transform = Transform3D(Basis.IDENTITY, Vector3(pos.x, 1.0, pos.z))
+				rb.lock_rotation = true
 			continue
-		var away := d.global_position - cam.global_position
+		var away := rb.global_position - cam.global_position
 		away.y = 0.0
 		away = away.normalized()
-		d.position += away * 4.0 * delta
-		d.rotation.y = atan2(-away.x, -away.z)
+		rb.sleeping = false
+		rb.linear_velocity = Vector3(away.x * 4.0, rb.linear_velocity.y, away.z * 4.0)
+		rb.rotation.y = atan2(-away.x, -away.z)
 		f["run"] -= delta
 		if f["run"] <= 0.0:
-			d.queue_free()
+			rb.queue_free()
 			fleeing.erase(f)
 
 
