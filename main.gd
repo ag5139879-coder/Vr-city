@@ -53,6 +53,11 @@ var building_scenes: Array[PackedScene] = []
 var car_scenes: Array[PackedScene] = []
 var npc_scenes: Array[PackedScene] = []
 
+# Cycle through every uploaded model before reusing one.
+var building_deck: Array[PackedScene] = []
+var car_deck: Array[PackedScene] = []
+var npc_deck: Array[PackedScene] = []
+
 var cars: Array = []
 var jack := {}
 var fleeing: Array = []
@@ -319,7 +324,7 @@ func _build_city() -> void:
 							)
 						else:
 							_spawn_model(
-								building_scenes[rng.randi() % building_scenes.size()],
+								_next_model(building_scenes, building_deck),
 								self,
 								c + Vector3(ox, 0, oz),
 								Vector2(16, 16),
@@ -355,10 +360,19 @@ func _build_city() -> void:
 # CARS AND NPC MODELS
 # --------------------------------------------------
 
+func _next_model(source: Array[PackedScene], deck: Array[PackedScene]) -> PackedScene:
+	if source.is_empty():
+		return null
+	if deck.is_empty():
+		deck.append_array(source)
+		deck.shuffle()
+	return deck.pop_back()
+
+
 func _make_car(color: Color) -> Node3D:
 	if not car_scenes.is_empty():
 		return _spawn_model(
-			car_scenes[rng.randi() % car_scenes.size()],
+			_next_model(car_scenes, car_deck),
 			null,
 			Vector3.ZERO,
 			Vector2(1.8, 4.2),
@@ -399,7 +413,7 @@ func _make_car(color: Color) -> Node3D:
 func _make_npc() -> Node3D:
 	# Use a random uploaded NPC model.
 	if not npc_scenes.is_empty():
-		var chosen: PackedScene = npc_scenes[rng.randi() % npc_scenes.size()]
+		var chosen: PackedScene = _next_model(npc_scenes, npc_deck)
 
 		return _spawn_model(
 			chosen,
