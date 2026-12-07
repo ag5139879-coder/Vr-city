@@ -1,6 +1,6 @@
 extends Node3D
 # VR City - a small original open-world VR sandbox for Meta Quest, made with Godot.
-# Everything (city, cars, people, props) is generated in code, so there are no asset files.
+# City and cars use GLB models from res://assets/ if present, otherwise generated boxes.
 
 const GRID := 5
 const CELL := 52.0
@@ -9,6 +9,13 @@ const LIMIT := GRID * CELL * 0.5 + 26.0
 const WALK_SPEED := 3.2
 const SEAT_BASE := Vector3(-0.45, 0.4, 0.5)
 const MAX_STEER := 1.2
+
+const BUILDING_DIR := "res://assets/buildings"
+const CAR_DIR := "res://assets/cars"
+const CAR_YAW := 0.0 # set to PI if the car models face backwards
+const HANDLE_REACH := 0.25
+const PULL_OPEN := 0.3
+const PULL_OUT := 0.5
 
 var origin: XROrigin3D
 var cam: XRCamera3D
@@ -37,9 +44,17 @@ var turn_ready := true
 var a_prev := false
 var rng := RandomNumberGenerator.new()
 
+var building_scenes: Array[PackedScene] = []
+var car_scenes: Array[PackedScene] = []
+var cars: Array = []
+var jack := {}
+var fleeing: Array = []
+
 
 func _ready() -> void:
 	rng.seed = 1234
+	building_scenes = _load_models(BUILDING_DIR)
+	car_scenes = _load_models(CAR_DIR)
 	_setup_xr()
 	_setup_environment()
 	_build_city()
@@ -112,6 +127,71 @@ func _box(parent: Node, pos: Vector3, size: Vector3, mat: Material, collide := f
 	return mi
 
 
+# ---------------------------------------------------------------- model helpers
+
+func _load_models(dir_path: String) -> Array[PackedScene]:
+	var out: Array[PackedScene] = []
+	var d := DirAccess.open(dir_path)
+	if d == null:
+		return out
+	var seen := {}
+	var files := Array(d.get_files())
+	files.sort()
+	for f in files:
+		var fname: String = f.trim_suffix(".import").trim_suffix(".remap")
+		if fname.get_extension().to_lower() == "glb" and not seen.has(fname):
+			seen[fname] = true
+			var res = load(dir_path + "/" + fname)
+			if res is PackedScene:
+				out.append(res)
+	return out
+
+
+func _collect_aabb(n: Node, xf: Transform3D, box: Array) -> void:
+	var t := xf
+	if n is Node3D:
+		t = xf * (n as Node3D).transform
+	if n is MeshInstance3D and (n as MeshInstance3D).mesh != null:
+		var b: AABB = t * (n as MeshInstance3D).mesh.get_aabb()
+		if box.is_empty():
+			box.append(b)
+		else:
+			box[0] = box[0].merge(b)
+	for c in n.get_children():
+		_collect_aabb(c, t, box)
+
+
+func _spawn_model(scene: PackedScene, parent: Node, pos: Vector3, fit: Vector2, yaw := 0.0) -> Node3D:
+	var inst := scene.instantiate() as Node3D
+	var holder := Node3D.new()
+	holder.add_child(inst)
+	inst.rotation.y = yaw
+	var box: Array = []
+	_collect_aabb(inst, Transform3D.IDENTITY, box)
+	if not box.is_empty():
+		var bb: AABB = box[0]
+		var s := minf(fit.x / maxf(bb.size.x, 0.001), fit.y / maxf(bb.size.z, 0.001))
+		s = minf(s, 40.0 / maxf(bb.size.y, 0.001))
+		inst.scale = Vector3.ONE * s
+		var c := bb.get_center()
+		inst.position = Vector3(-c.x * s, -bb.position.y * s, -c.z * s)
+	holder.position = pos
+	if parent != null:
+		parent.add_child(holder)
+	return holder
+
+
+func _collider(pos: Vector3, size: Vector3) -> void:
+	var sb := StaticBody3D.new()
+	var cs := CollisionShape3D.new()
+	var bs := BoxShape3D.new()
+	bs.size = size
+	cs.shape = bs
+	sb.add_child(cs)
+	sb.position = pos
+	add_child(sb)
+
+
 # ---------------------------------------------------------------- world
 
 func _build_city() -> void:
@@ -132,7 +212,11 @@ func _build_city() -> void:
 					if i != skip:
 						var h := rng.randf_range(8.0, 36.0)
 						var col: Color = palette[rng.randi() % palette.size()]
-						_box(self, c + Vector3(ox, h * 0.5, oz), Vector3(16.0, h, 16.0), _mat(col), true)
+						if building_scenes.is_empty():
+							_box(self, c + Vector3(ox, h * 0.5, oz), Vector3(16.0, h, 16.0), _mat(col), true)
+						else:
+							_spawn_model(building_scenes[rng.randi() % building_scenes.size()], self, c + Vector3(ox, 0, oz), Vector2(16, 16), (rng.randi() % 4) * PI / 2.0)
+							_collider(c + Vector3(ox, 10, oz), Vector3(16, 20, 16))
 						rects.append(Rect2(c.x + ox - 8.0, c.z + oz - 8.0, 16.0, 16.0))
 					i += 1
 	var yellow := _mat(Color(0.9, 0.8, 0.2))
@@ -143,6 +227,8 @@ func _build_city() -> void:
 
 
 func _make_car(color: Color) -> Node3D:
+	if not car_scenes.is_empty():
+		return _spawn_model(car_scenes[rng.randi() % car_scenes.size()], null, Vector3.ZERO, Vector2(1.8, 4.2), CAR_YAW)
 	var n := Node3D.new()
 	var body := _mat(color)
 	var dark := _mat(Color(0.08, 0.08, 0.08))
@@ -166,6 +252,45 @@ func _make_car(color: Color) -> Node3D:
 			w.position = Vector3(sx, 0.35, sz)
 			n.add_child(w)
 	return n
+
+
+func _make_npc() -> Node3D:
+	var n := Node3D.new()
+	var cm := CapsuleMesh.new()
+	cm.radius = 0.25
+	cm.height = 1.6
+	var body := MeshInstance3D.new()
+	body.mesh = cm
+	body.material_override = _mat(Color.from_hsv(rng.randf(), 0.5, 0.8))
+	body.position.y = 0.8
+	n.add_child(body)
+	var head := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.14
+	sm.height = 0.28
+	head.mesh = sm
+	head.material_override = _mat(Color(0.9, 0.75, 0.6))
+	head.position.y = 1.72
+	n.add_child(head)
+	return n
+
+
+func _add_driver(n: Node3D) -> Node3D:
+	var d := _make_npc()
+	d.position = Vector3(-0.45, 0.2, 0.5)
+	d.scale = Vector3(1, 0.65, 1)
+	n.add_child(d)
+	return d
+
+
+func _rig_car(n: Node3D) -> Dictionary:
+	var handle := _box(n, Vector3(-0.97, 0.85, 0.4), Vector3(0.06, 0.05, 0.22), _mat(Color(0.95, 0.95, 0.95)))
+	var hinge := Node3D.new()
+	hinge.position = Vector3(-0.92, 0.7, -0.1)
+	hinge.visible = false
+	n.add_child(hinge)
+	_box(hinge, Vector3(0, 0, 0.5), Vector3(0.05, 0.7, 1.0), _mat(Color(0.5, 0.55, 0.6)))
+	return {"node": n, "driver": null, "open": false, "handle": handle, "hinge": hinge}
 
 
 func _make_body(size: Vector3, mass: float, color: Color, with_mesh := true) -> RigidBody3D:
@@ -211,6 +336,7 @@ func _build_player() -> void:
 	car = _make_car(Color(0.85, 0.1, 0.1))
 	car.position = Vector3(21.9, 0.0, -3.0)
 	add_child(car)
+	cars.append(_rig_car(car))
 	wheel_pivot = Node3D.new()
 	wheel_pivot.position = Vector3(-0.45, 1.05, -0.1)
 	wheel_pivot.rotation.x = -0.6
@@ -242,7 +368,7 @@ func _build_props() -> void:
 		crate.position = Vector3(20.6 + (i % 4) * 0.45, 0.25 + floorf(i / 4.0) * 0.45, 5.8)
 		add_child(crate)
 	var l := Label3D.new()
-	l.text = "VR CITY\nLeft stick: walk   Right stick: turn\nGrip: pick things up (gun is on the table)\nTrigger: shoot\nGo to the red car, press A to get in or out\nRight trigger: gas   Left trigger: brake/reverse\nGrab the wheel with grip to steer (or left stick)"
+	l.text = "VR CITY\nLeft stick: walk   Right stick: turn\nGrip: pick things up (gun is on the table)\nTrigger: shoot\nCARJACK: grip a car's white door handle and pull it out,\nthen grip the driver and pull him out. Press A to get in.\nRight trigger: gas   Left trigger: brake/reverse\nGrab the wheel with grip to steer (or left stick)"
 	l.font_size = 40
 	l.pixel_size = 0.004
 	l.outline_size = 12
@@ -306,7 +432,14 @@ func _build_traffic() -> void:
 			n.position = Vector3(s, 0, r) + lane
 		n.rotation.y = atan2(-dir.x, -dir.z)
 		add_child(n)
-		traffic.append({"node": n, "dir": dir, "speed": rng.randf_range(6.0, 11.0)})
+		var spd := rng.randf_range(6.0, 11.0)
+		var info := _rig_car(n)
+		info["dir"] = dir
+		info["speed"] = spd
+		info["cur"] = spd
+		info["driver"] = _add_driver(n)
+		traffic.append(info)
+		cars.append(info)
 
 
 # ---------------------------------------------------------------- per frame
@@ -322,6 +455,8 @@ func _process(delta: float) -> void:
 	else:
 		_walk(delta)
 	_update_grabs()
+	_update_carjack()
+	_update_fleeing(delta)
 	_update_gun()
 	_update_peds(delta)
 	_update_traffic(delta)
@@ -383,14 +518,31 @@ func _toggle_car() -> void:
 		in_car = false
 		wheel_grab.clear()
 		origin.global_transform = car.global_transform * Transform3D(seat.basis, Vector3(seat.origin.x - 1.95, 0.0, seat.origin.z))
-	elif car.global_position.distance_to(cam.global_position) < 4.5:
-		var hy := cam.transform.basis.get_euler().y
-		var sb := Basis(Vector3.UP, -hy)
-		var hp := cam.position
-		var off := sb * Vector3(hp.x, 0.0, hp.z)
-		seat = Transform3D(sb, SEAT_BASE - off)
-		in_car = true
-		car_speed = 0.0
+		return
+	var best: Dictionary = {}
+	var bd := 4.5
+	for info in cars:
+		if info["driver"] != null:
+			continue
+		var d: float = (info["node"] as Node3D).global_position.distance_to(cam.global_position)
+		if d < bd:
+			bd = d
+			best = info
+	if best.is_empty():
+		return
+	(best["hinge"] as Node3D).visible = false
+	var n: Node3D = best["node"]
+	if n != car:
+		wheel_pivot.get_parent().remove_child(wheel_pivot)
+		n.add_child(wheel_pivot)
+		car = n
+	var hy := cam.transform.basis.get_euler().y
+	var sb := Basis(Vector3.UP, -hy)
+	var hp := cam.position
+	var off := sb * Vector3(hp.x, 0.0, hp.z)
+	seat = Transform3D(sb, SEAT_BASE - off)
+	in_car = true
+	car_speed = 0.0
 
 
 func _drive(delta: float) -> void:
@@ -489,6 +641,85 @@ func _drop(n: String) -> void:
 	held[n] = null
 
 
+# ---------------------------------------------------------------- carjacking
+
+func _find_jack_target(p: Vector3) -> Dictionary:
+	for info in cars:
+		var node: Node3D = info["node"]
+		if not info["open"]:
+			if p.distance_to((info["handle"] as Node3D).global_position) < HANDLE_REACH:
+				return {"info": info, "start": p, "stage": "door"}
+		elif info["driver"] != null:
+			if p.distance_to(node.to_global(Vector3(-0.45, 0.9, 0.5))) < 0.6:
+				return {"info": info, "start": p, "stage": "driver"}
+	return {}
+
+
+func _update_carjack() -> void:
+	for n in ["left", "right"]:
+		var c: XRController3D = hands[n]
+		if in_car or held[n] != null or c.get_float("grip") < 0.7:
+			jack.erase(n)
+			continue
+		var p := c.global_position
+		if not jack.has(n) or jack[n].is_empty():
+			jack[n] = _find_jack_target(p)
+		var j: Dictionary = jack[n]
+		if j.is_empty() or j["stage"] == "wait":
+			continue
+		var info: Dictionary = j["info"]
+		var node: Node3D = info["node"]
+		var out_dir := (node.global_transform.basis * Vector3(-1, 0, 0)).normalized()
+		if j["stage"] == "door":
+			if (p - j["start"]).dot(out_dir) > PULL_OPEN:
+				info["open"] = true
+				var h: Node3D = info["hinge"]
+				h.rotation.y = deg_to_rad(-70.0)
+				h.visible = true
+				c.trigger_haptic_pulse("haptic", 0.0, 0.6, 0.12, 0.0)
+				j["stage"] = "wait"
+		elif j["stage"] == "driver":
+			if info["driver"] != null and p.distance_to(j["start"]) > PULL_OUT:
+				_eject_driver(info)
+				c.trigger_haptic_pulse("haptic", 0.0, 1.0, 0.2, 0.0)
+				j["stage"] = "wait"
+
+
+func _eject_driver(info: Dictionary) -> void:
+	var d: Node3D = info["driver"]
+	var node: Node3D = info["node"]
+	info["driver"] = null
+	traffic.erase(info)
+	d.get_parent().remove_child(d)
+	add_child(d)
+	d.scale = Vector3.ONE
+	d.global_position = node.to_global(Vector3(-1.7, 0.25, 0.5))
+	d.rotation = Vector3(-PI / 2.0, node.rotation.y, 0.0)
+	fleeing.append({"node": d, "t": 3.0, "run": 8.0})
+
+
+func _update_fleeing(delta: float) -> void:
+	for f in fleeing.duplicate():
+		var d: Node3D = f["node"]
+		if f["t"] > 0.0:
+			f["t"] -= delta
+			if f["t"] <= 0.0:
+				d.rotation = Vector3.ZERO
+				d.position.y = 0.0
+			continue
+		var away := d.global_position - cam.global_position
+		away.y = 0.0
+		away = away.normalized()
+		d.position += away * 4.0 * delta
+		d.rotation.y = atan2(-away.x, -away.z)
+		f["run"] -= delta
+		if f["run"] <= 0.0:
+			d.queue_free()
+			fleeing.erase(f)
+
+
+# ---------------------------------------------------------------- gun, peds, traffic
+
 func _update_gun() -> void:
 	for n in ["left", "right"]:
 		var holding: bool = held[n] == gun and not in_car
@@ -563,9 +794,13 @@ func _update_peds(delta: float) -> void:
 
 
 func _update_traffic(delta: float) -> void:
+	var pp := cam.global_position
 	for t in traffic:
 		var node: Node3D = t["node"]
 		var dir: Vector3 = t["dir"]
-		node.position += dir * float(t["speed"]) * delta
+		var stop: bool = t["open"] or (not in_car and node.global_position.distance_to(pp) < 6.0)
+		var target: float = 0.0 if stop else float(t["speed"])
+		t["cur"] = move_toward(float(t["cur"]), target, (12.0 if stop else 4.0) * delta)
+		node.position += dir * float(t["cur"]) * delta
 		if node.position.dot(dir) > LIMIT:
 			node.position -= dir * LIMIT * 2.0
