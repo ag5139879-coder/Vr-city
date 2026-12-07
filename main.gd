@@ -14,7 +14,7 @@ const BUILDING_DIR := "res://assets/buildings"
 const CAR_DIR := "res://assets/cars"
 const NPC_DIR := "res://assets/NPCS"
 
-const CAR_YAW := 0.0
+const CAR_YAW := PI
 const HANDLE_REACH := 0.25
 const PULL_OPEN := 0.35
 const DRAG_CLEAR := 1.0
